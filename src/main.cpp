@@ -1,71 +1,46 @@
-#define LGFX_USE_V1
 #include <Arduino.h>
-#include <LovyanGFX.hpp>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <XPT2046_Touchscreen.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <cstring>
 
-// --- 1. LovyanGFX Display & Touch Configuration (30-Pin ESP32) ---
-class LGFX : public lgfx::LGFX_Device {
-  lgfx::Panel_ILI9341 _panel_instance;
-  lgfx::Bus_SPI       _bus_instance;
-  lgfx::Touch_XPT2046 _touch_instance; // Built-in touch driver for ILI9341 modules
+// --- Hardware Pin Definitions ---
+// SPI data pins (VSPI hardware): keep these fixed.
+// CS/RST moved off boot-strapping / onboard-LED pins (GPIO15, GPIO2) to avoid boot/reset issues.
+constexpr int TFT_DC  = 4;
+constexpr int TFT_CS  = 5;   // was 15 (strapping pin - must be HIGH at boot)
+constexpr int TFT_RST = 22;  // was 2 (strapping pin + often onboard LED)
+constexpr int TFT_MISO = 19;          
+constexpr int TFT_MOSI = 23;            
+constexpr int TFT_CLK  = 18;
+constexpr int TFT_LED  = 27;   // Backlight LED — wire display LED pin to GPIO27 (GPIO33 is used by CH2 pot)
 
-public:
-  LGFX(void) {
-    // SPI Bus Setup
-    auto cfg_bus = _bus_instance.config();
-    cfg_bus.spi_host = VSPI_HOST;
-    cfg_bus.spi_mode = 0;
-    cfg_bus.freq_write = 40000000;
-    cfg_bus.freq_read  = 16000000;
-    cfg_bus.spi_3wire  = false;
-    cfg_bus.use_lock   = true;
-    cfg_bus.dma_channel = SPI_DMA_CH_AUTO;
-    
-    cfg_bus.pin_sclk = 18; // SCK
-    cfg_bus.pin_miso = 19; // MISO (T_OUT)
-    cfg_bus.pin_mosi = 23; // MOSI
-    cfg_bus.pin_dc   = 2;  // Data/Command
-    
-    _bus_instance.config(cfg_bus);
-    _panel_instance.setBus(&_bus_instance);
+// Touch Screen Pin Definition
+constexpr int kTouchCsPin = 21; // T_CS
 
-    // Panel Setup
-    auto cfg_panel = _panel_instance.config();
-    cfg_panel.pin_cs   = 15;
-    cfg_panel.pin_rst  = 4;
-    cfg_panel.pin_busy = -1;
-    cfg_panel.panel_width  = 240;
-    cfg_panel.panel_height = 320;
-    cfg_panel.offset_x     = 0;
-    cfg_panel.offset_y     = 0;
-    cfg_panel.invert       = false;
-    cfg_panel.rgb_order    = false;
-    _panel_instance.config(cfg_panel);
+// Initialize Adafruit ILI9341 and XPT2046 Touch
+Adafruit_ILI9341 tft = Adafruit_ILI9341(TFT_CS, TFT_DC, TFT_MOSI, TFT_CLK, TFT_RST, TFT_MISO);
+XPT2046_Touchscreen ts(kTouchCsPin);
 
-    // Touch Controller Setup (XPT2046)
-    auto cfg_touch = _touch_instance.config();
-    cfg_touch.x_min      = 0;
-    cfg_touch.x_max      = 240;
-    cfg_touch.y_min      = 0;
-    cfg_touch.y_max      = 320;
-    cfg_touch.pin_int    = -1;
-    cfg_touch.pin_cs     = 21; // Touch Chip Select (T_CS)
-    cfg_touch.bus_shared = true;
-    cfg_touch.freq       = 2500000;
-    _touch_instance.config(cfg_touch);
-    _panel_instance.setTouch(&_touch_instance);
-
-    setPanel(&_panel_instance);
-  }
-};
-
-LGFX tft;
-
-// --- 2. Protocol & State Variables ---
+// --- Protocol, Hardware Controls & State Variables ---
 namespace {
-constexpr int kStm32RxPin = 16;
-constexpr int kStm32TxPin = 17;
+// STM32 UART Pin Definitions
+// NOTE: GPIO16/17 caused the display to go white when connected.
+// GPIO16 is tied to SPI flash WP on many ESP32 modules -> moved to 25/26.
+constexpr int kStm32RxPin = 25;  // was 16
+constexpr int kStm32TxPin = 26;  // was 17
 constexpr uint32_t kUartBaud = 921600;
 constexpr size_t kFrameSize = 15;
+
+// Dual-Row Potentiometer Pins (Connected to 30-Pin ESP32 ADC inputs)
+constexpr int kPotTimebaseZoom = 34; // Pot 1, Sec A -> Horizontal Zoom / Timebase
+constexpr int kPotTriggerPos   = 35; // Pot 1, Sec B -> Vertical Offset / Position
+constexpr int kPotCh1Scale     = 32; // Pot 2, Sec A -> CH1 Vertical Gain/Scale
+constexpr int kPotCh2Scale     = 33; // Pot 2, Sec B -> CH2 Vertical Gain/Scale
 
 HardwareSerial ScopeUart(2);
 uint8_t frameBuffer[kFrameSize];
@@ -73,11 +48,20 @@ size_t frameLength = 0;
 uint32_t framesReceived = 0;
 uint32_t checksumErrors = 0;
 
+// Software switch to enable/disable the STM32 UART link (RX/TX).
+// Set false to silence the STM link without rewiring. Toggle at runtime
+// over USB Serial with: "stm on" / "stm off" / "stm status".
+bool gStmLinkEnabled = true;
+
+// Synchronization between cores (Core 0 = UART reception, Core 1 = Display)
+SemaphoreHandle_t xWaveformMutex = NULL;
+TaskHandle_t uartTaskHandle = NULL;
+
 // Parsed values
 uint16_t currentCh1Val = 0;
 uint16_t currentCh2Val = 0;
 
-// Display/Plot Buffers for Waveform History (Width = 298 pixels to fit inside the box)
+// Display/Plot Buffers for Waveform History (Width = 298 pixels)
 constexpr int kPlotWidth = 298;
 uint8_t ch1History[kPlotWidth];
 uint8_t ch2History[kPlotWidth];
@@ -89,20 +73,16 @@ int activeChannelView = 0;
 // Touch debounce timer
 unsigned long lastTouchTime = 0;
 
-uint32_t readLittleEndian32(const uint8_t* bytes) {
-  return static_cast<uint32_t>(bytes[0])
-      | (static_cast<uint32_t>(bytes[1]) << 8)
-      | (static_cast<uint32_t>(bytes[2]) << 16)
-      | (static_cast<uint32_t>(bytes[3]) << 24);
-}
+// No-data timeout: if no valid frame received within this many ms, show "NO DATA"
+constexpr unsigned long kNoDataTimeoutMs = 2000;
+unsigned long lastFrameTime = 0;  // millis() when last valid frame was received
 
-uint16_t readLittleEndian16(const uint8_t* bytes) {
+uint32_t readLittleEndian16(const uint8_t* bytes) {
   return static_cast<uint16_t>(bytes[0])
       | (static_cast<uint16_t>(bytes[1]) << 8);
 }
 
 void processFrame() {
-  // Uses your original additive checksum
   uint8_t checksum = 0;
   for (size_t i = 0; i < kFrameSize - 1; ++i) {
     checksum = static_cast<uint8_t>(checksum + frameBuffer[i]);
@@ -114,43 +94,38 @@ void processFrame() {
   }
 
   ++framesReceived;
-  
-  const uint32_t timestampUs = readLittleEndian32(&frameBuffer[2]);
+  lastFrameTime = millis();  // record last valid frame time
+
   uint16_t ch1High = readLittleEndian16(&frameBuffer[6]);
   uint16_t ch2High = readLittleEndian16(&frameBuffer[10]);
 
   currentCh1Val = ch1High;
   currentCh2Val = ch2High;
 
-  // Map 12-bit ADC (0-4095) to fit cleanly inside the 116-pixel high inner plotting window (Y: 28 to 142)
-  ch1History[plotIndex] = map(ch1High, 0, 4095, 114, 28);
-  ch2History[plotIndex] = map(ch2High, 0, 4095, 114, 28);
+  // Read the physical dual-potentiometers for real-time vertical scaling gain
+  int pot1Val = analogRead(kPotCh1Scale); 
+  int pot2Val = analogRead(kPotCh2Scale); 
 
+  float ch1ScaleFactor = map(pot1Val, 0, 4095, 50, 300) / 100.0f;
+  float ch2ScaleFactor = map(pot2Val, 0, 4095, 50, 300) / 100.0f;
+
+  int centerBaseline = 85;
+  int ch1ScaledOffset = (int)((ch1High - 512) * ch1ScaleFactor);
+  int ch2ScaledOffset = (int)((ch2High - 512) * ch2ScaleFactor);
+
+  xSemaphoreTake(xWaveformMutex, portMAX_DELAY);
+  ch1History[plotIndex] = constrain(centerBaseline - ch1ScaledOffset, 28, 142);
+  ch2History[plotIndex] = constrain(centerBaseline - ch2ScaledOffset, 28, 142);
   plotIndex = (plotIndex + 1) % kPlotWidth;
+  xSemaphoreGive(xWaveformMutex);
 
-  // Throttled debug print over USB (115200 baud)
   if (framesReceived % 100 == 0) {
-    const uint16_t ch1Low = readLittleEndian16(&frameBuffer[8]);
-    const uint16_t ch2Low = readLittleEndian16(&frameBuffer[12]);
-
-    Serial.print("frames=");
-    Serial.print(framesReceived);
-    Serial.print(" timestamp_us=");
-    Serial.print(timestampUs);
-    Serial.print(" CH1=");
-    Serial.print(ch1High);
-    Serial.print('/');
-    Serial.print(ch1Low);
-    Serial.print(" CH2=");
-    Serial.print(ch2High);
-    Serial.print('/');
-    Serial.print(ch2Low);
-    Serial.print(" checksum_errors=");
-    Serial.println(checksumErrors);
+    Serial.print("pkt="); Serial.print(framesReceived);
+    Serial.print(" ch1h="); Serial.print(ch1High);
+    Serial.print(" ch2h="); Serial.println(ch2High);
   }
 }
 
-// Robust state machine to maintain byte alignment and catch sync patterns cleanly
 void receiveByte(uint8_t value) {
   if (frameLength == 0) {
     if (value == 0xA5) {
@@ -182,84 +157,113 @@ void receiveByte(uint8_t value) {
 }
 
 void drawUIStatic() {
-  tft.fillScreen(TFT_BLACK);
-  
+  tft.fillScreen(ILI9341_BLACK);
+
   // Title bar
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextColor(ILI9341_WHITE, ILI9341_BLACK);
   tft.setTextSize(1);
-  tft.setCursor(10, 5);
+  tft.setCursor(5, 3);
   tft.println("STM32 Dual-Channel Scope");
 
-  // Plot Window Frame (Box from X:10 to 310, Y:25 to 145)
-  tft.drawRect(10, 25, 300, 120, TFT_DARKGREY);
+  // Touch Buttons — smaller, no borders around plot area
+  int btnY = 158;
+  int btnH = 26;
+  tft.fillRect(4,  btnY, 94,  btnH, ILI9341_BLUE);      // CH1
+  tft.fillRect(108, btnY, 94,  btnH, ILI9341_MAGENTA); // CH2
+  tft.fillRect(212, btnY, 104, btnH, ILI9341_DARKGREY); // BOTH
 
-  // Touch Buttons at the bottom
-  tft.fillRect(10, 160, 90, 35, TFT_BLUE);
-  tft.fillRect(110, 160, 90, 35, TFT_MAGENTA);
-  tft.fillRect(210, 160, 100, 35, TFT_DARKGREY);
-
-  tft.setTextColor(TFT_WHITE);
+  tft.setTextColor(ILI9341_WHITE);
   tft.setTextSize(1);
-  tft.setCursor(25, 172); tft.print("CH 1");
-  tft.setCursor(125, 172); tft.print("CH 2");
-  tft.setCursor(225, 172); tft.print("BOTH");
+  tft.setCursor(22, btnY + 8); tft.print("CH1");
+  tft.setCursor(126, btnY + 8); tft.print("CH2");
+  tft.setCursor(234, btnY + 8); tft.print("BOTH");
 }
 
 void handleTouchInput() {
-  int32_t x, y;
-  if (tft.getTouch(&x, &y)) {
+  if (ts.touched()) {
+    TS_Point p = ts.getPoint();
+    
+    // Map raw touch sensor coordinates to screen pixels (320x240 landscape)
+    int screenX = map(p.y, 3800, 200, 0, 320);
+    int screenY = map(p.x, 200, 3800, 0, 240);
+
     if (millis() - lastTouchTime > 300) { // Debounce
       lastTouchTime = millis();
       
-      // Check button regions (y between 160 and 195)
-      if (y >= 160 && y <= 195) {
-        if (x >= 10 && x <= 100) {
+      if (screenY >= 158 && screenY <= 184) {
+        if (screenX >= 4 && screenX <= 98) {
           activeChannelView = 1; // CH1 Only
-        } else if (x >= 110 && x <= 200) {
+        } else if (screenX >= 108 && screenX <= 202) {
           activeChannelView = 2; // CH2 Only
-        } else if (x >= 210 && x <= 310) {
+        } else if (screenX >= 212 && screenX <= 316) {
           activeChannelView = 0; // Both
         }
-        drawUIStatic(); // Redraw interface layout on switch
+        drawUIStatic();
       }
     }
   }
 }
 
 void redrawWaveformPlot() {
-  // Clear plot area inside box
-  tft.fillRect(11, 26, 298, 118, TFT_BLACK);
+  // Clear plot area (widened, no borders)
+  tft.fillRect(4, 22, 308, 126, ILI9341_BLACK);
 
-  // Draw grid center reference lines
-  tft.drawFastHLine(11, 85, 298, 0x39C4); // Horizontal middle line
-  tft.drawFastVLine(160, 26, 118, 0x39C4); // Vertical center line
+  // Draw grid center reference lines across full width
+  tft.drawFastHLine(4, 85, 308, ILI9341_DARKGREY);
+  tft.drawFastVLine(160, 22, 126, ILI9341_DARKGREY);
 
-  // Render historical wave plot across the plot width
-  for (int i = 0; i < kPlotWidth - 1; i++) {
-    int idx1 = (plotIndex + i) % kPlotWidth;
-    int idx2 = (plotIndex + i + 1) % kPlotWidth;
-    
-    int x1 = 11 + i;
-    int x2 = 12 + i;
+  // No-data indicator: if no valid frame received within timeout, show "NO DATA"
+  if (millis() - lastFrameTime > kNoDataTimeoutMs) {
+    tft.setTextColor(ILI9341_RED, ILI9341_BLACK);
+    tft.setTextSize(2);
+    tft.setCursor(110, 70);
+    tft.print("NO DATA");
+    tft.setTextSize(1);
+    tft.setCursor(95, 95);
+    tft.print("Check STM32 TX/RX wiring");
+    return;
+  }
+
+  // Read Timebase Zoom potentiometer (GPIO 34)
+  int zoomPotVal = analogRead(kPotTimebaseZoom);
+  int sampleStep = map(zoomPotVal, 0, 4095, 1, 4);
+
+  // Snapshot shared waveform data under mutex (Core 0 writes, Core 1 reads)
+  static uint8_t localCh1[kPlotWidth];
+  static uint8_t localCh2[kPlotWidth];
+  int localIndex;
+  xSemaphoreTake(xWaveformMutex, portMAX_DELAY);
+  memcpy(localCh1, ch1History, kPlotWidth);
+  memcpy(localCh2, ch2History, kPlotWidth);
+  localIndex = plotIndex;
+  xSemaphoreGive(xWaveformMutex);
+
+  // Render historical wave plot across the plot width with dynamic timebase zoom step
+  for (int i = 0; i < kPlotWidth - sampleStep; i += sampleStep) {
+    int idx1 = (localIndex + i) % kPlotWidth;
+    int idx2 = (localIndex + i + sampleStep) % kPlotWidth;
+
+    int x1 = 4 + i;
+    int x2 = 4 + i + sampleStep;
 
     // Plot CH1 (Cyan)
     if (activeChannelView == 0 || activeChannelView == 1) {
-      int y1 = constrain(ch1History[idx1], 28, 142);
-      int y2 = constrain(ch1History[idx2], 28, 142);
-      tft.drawLine(x1, y1, x2, y2, TFT_CYAN);
+      int y1 = constrain(localCh1[idx1], 28, 142);
+      int y2 = constrain(localCh1[idx2], 28, 142);
+      tft.drawLine(x1, y1, x2, y2, ILI9341_CYAN);
     }
 
     // Plot CH2 (Magenta)
     if (activeChannelView == 0 || activeChannelView == 2) {
-      int y1 = constrain(ch2History[idx1], 28, 142);
-      int y2 = constrain(ch2History[idx2], 28, 142);
-      tft.drawLine(x1, y1, x2, y2, TFT_MAGENTA);
+      int y1 = constrain(localCh2[idx1], 28, 142);
+      int y2 = constrain(localCh2[idx2], 28, 142);
+      tft.drawLine(x1, y1, x2, y2, ILI9341_MAGENTA);
     }
   }
 
   // Display status text below buttons
-  tft.fillRect(10, 205, 300, 30, TFT_BLACK);
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.fillRect(10, 205, 300, 30, ILI9341_BLACK);
+  tft.setTextColor(ILI9341_WHITE, ILI9341_BLACK);
   tft.setCursor(10, 205);
   tft.print("Mode: ");
   if (activeChannelView == 1) tft.print("CH1 Only");
@@ -271,30 +275,93 @@ void redrawWaveformPlot() {
 }
 }  // namespace
 
+// ============ CORE 0: UART RECEPTION TASK (forward declaration) ============
+void uartTask(void *pvParameters);
+
 void setup() {
-  Serial.begin(115200); // Kept at 115200 as requested
-  
+  Serial.begin(115200);
+
+  // Create mutex for shared waveform data (UART Core 0 <-> Display Core 1)
+  xWaveformMutex = xSemaphoreCreateMutex();
+  if (xWaveformMutex == NULL) {
+    Serial.println("Failed to create waveform mutex!");
+  }  
+  pinMode(kPotTimebaseZoom, INPUT);
+  pinMode(kPotTriggerPos, INPUT);
+  pinMode(kPotCh1Scale, INPUT);
+  pinMode(kPotCh2Scale, INPUT);
+
   // Initialize Display & Touch
-  tft.init();
-  tft.setRotation(1); // Landscape mode
+  pinMode(TFT_LED, OUTPUT);
+  digitalWrite(TFT_LED, HIGH);   // Turn backlight ON immediately
+
+  tft.begin();
+  tft.setRotation(1);            // Landscape mode (320x240)
+
+  // Startup test pattern — confirms display controller is alive
+  tft.fillScreen(ILI9341_BLACK);
+  tft.setTextColor(ILI9341_GREEN, ILI9341_BLACK);
+  tft.setTextSize(2);
+  tft.setCursor(70, 60);
+  tft.print("SCOPE READY");
+  delay(800);
+  tft.fillScreen(ILI9341_BLACK);
+
+  ts.begin();
+  ts.setRotation(1);
+
   drawUIStatic();
 
-  // Initialize UART connection to STM32
+  // --- Create UART reception task on Core 0 ---
+  xTaskCreatePinnedToCore(
+    uartTask,      // task function
+    "UART_Rx",     // name
+    4096,          // stack size (bytes)
+    NULL,          // parameter
+    2,             // priority
+    &uartTaskHandle,
+    0              // Core 0
+  );
+
+  // Initialize UART connection to STM32 (GPIO25/26 on Core 1)
   ScopeUart.begin(kUartBaud, SERIAL_8N1, kStm32RxPin, kStm32TxPin);
 
-  Serial.println("ESP32 oscilloscope receiver & display ready");
+  Serial.println("ESP32 dual-core oscilloscope ready (Core0=UART, Core1=Display)");
 }
 
 void loop() {
-  while (ScopeUart.available() > 0) {
-    receiveByte(static_cast<uint8_t>(ScopeUart.read()));
+  // Core 1: Display & Touch only. UART reception runs independently on Core 0.
+  handleTouchInput();
+  if (Serial.available() > 0) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd.equalsIgnoreCase("stm on")) {
+      gStmLinkEnabled = true;
+      Serial.println("STM link: ENABLED");
+    } else if (cmd.equalsIgnoreCase("stm off")) {
+      gStmLinkEnabled = false;
+      Serial.println("STM link: DISABLED");
+    } else if (cmd.equalsIgnoreCase("stm status")) {
+      Serial.print("STM link: ");
+      Serial.println(gStmLinkEnabled ? "ENABLED" : "DISABLED");
+    }
   }
 
-  // Handle touch screen selection
-  handleTouchInput();
-
-  // Refresh waveform graph & status
   redrawWaveformPlot();
 
-  delay(15); // ~60fps smooth loop cap
+  delay(15); 
+}
+
+// ============ CORE 0: UART RECEPTION TASK ============
+void uartTask(void *pvParameters) {
+  for (;;) {
+    // Fast-drain STM32 UART buffer safely without locking up (only when link enabled)
+    if (gStmLinkEnabled) {
+      while (ScopeUart.available() > 0) {
+        receiveByte(static_cast<uint8_t>(ScopeUart.read()));
+      }
+    }
+    // Yield to other tasks / watchdog
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
 }
