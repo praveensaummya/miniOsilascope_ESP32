@@ -42,5 +42,19 @@ The test command requires the return wire from ESP32 GPIO17 to STM32 PB11 in
 addition to the STM32-to-ESP32 data wire on PB10/GPIO16. The STM32 defers the
 short PONG response until an in-progress waveform DMA transmission is finished.
 
+## Temporarily pause waveform capture
+
+Enter `test on` in the same USB serial monitor to request test mode. The STM32
+stops its ADC trigger and DMA, discards any pending sample blocks, and
+acknowledges the request. The ESP32 then ignores waveform frames while test
+mode is active; `ping` remains available to test both UART directions. Enter
+`test off` to resume acquisition. The ESP32 waits for an STM32 acknowledgement
+before changing its local mode and reports a timeout if the STM32 does not
+respond within three seconds.
+
+The STM32 CH340 console can independently test the reverse direction: open
+that serial port at 115200 baud and enter `esp_ping`. The ESP32 automatically
+answers a valid STM32 PING request with PONG over UART2.
+
 Build/flash with PlatformIO for the `esp32dev` environment. Open the USB
 serial monitor at 115200 baud to see receiver status.
