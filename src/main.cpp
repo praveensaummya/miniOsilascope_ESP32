@@ -6,6 +6,7 @@
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include <cstring>
+#include <Preferences.h>
 
 // --- Hardware Pin Definitions ---
 // SPI data pins (VSPI hardware): keep these fixed.
@@ -101,6 +102,18 @@ uint32_t checksumErrors = 0;
 // over USB Serial with: "stm on" / "stm off" / "stm status".
 bool gStmLinkEnabled = true;
 
+// Debug printing switch for RX frames and error rate.
+// Default: OFF (silent). Toggle at runtime over USB Serial with: "dbg on" / "dbg off" / "dbg status".
+// Value persists across reboots via NVS.
+bool gDbgPrintEnabled = false;
+
+// Status printing switch: enable/disable the "STATUS: ..." line every second.
+// Default: ON (for debugging). Toggling OFF saves to NVS so it persists across reboots.
+bool gStatusPrintEnabled = true;
+
+// NVS handle for persistent settings
+Preferences preferences;
+
 // Synchronization between cores (Core 0 = UART reception, Core 1 = Display)
 SemaphoreHandle_t xWaveformMutex = NULL;
 TaskHandle_t uartTaskHandle = NULL;
@@ -167,7 +180,7 @@ void processFrame() {
   plotIndex = (plotIndex + 1) % kPlotWidth;
   xSemaphoreGive(xWaveformMutex);
 
-  if (framesReceived % 10 == 0) {
+  if (gDbgPrintEnabled && framesReceived % 10 == 0) {
     Serial.print("pkt="); Serial.print(framesReceived);
     Serial.print(" ch1h="); Serial.print(ch1High);
     Serial.print(" ch2h="); Serial.println(ch2High);
@@ -179,7 +192,6 @@ void receiveByte(uint8_t value) {
     if (value == 0xA5) {
       frameBuffer[0] = value;
       frameLength = 1;
-      Serial.println("RX: frame start 0xA5 detected");
     }
     return;
   }
@@ -348,6 +360,12 @@ void uartTask(void *pvParameters);
 void setup() {
   Serial.begin(115200);
 
+  // Initialize NVS (Non-Volatile Storage) for persistent settings
+  preferences.begin("scope", true); // true = read-only initially
+  // Read saved settings
+  gDbgPrintEnabled = preferences.getBool("dbg_enable", false);
+  gStatusPrintEnabled = preferences.getBool("status_print", true);  // default ON
+
   // Create mutex for shared waveform data (UART Core 0 <-> Display Core 1)
   xWaveformMutex = xSemaphoreCreateMutex();
   if (xWaveformMutex == NULL) {
@@ -411,6 +429,33 @@ void loop() {
     } else if (cmd.equalsIgnoreCase("stm status")) {
       Serial.print("STM link: ");
       Serial.println(gStmLinkEnabled ? "ENABLED" : "DISABLED");
+    } else if (cmd.equalsIgnoreCase("status print on")) {
+      gStatusPrintEnabled = true;
+      preferences.putBool("status_print", gStatusPrintEnabled);
+      Serial.println("STATUS printing: ON (persists across reboots)");
+    } else if (cmd.equalsIgnoreCase("status print off")) {
+      gStatusPrintEnabled = false;
+      preferences.putBool("status_print", gStatusPrintEnabled);
+      Serial.println("STATUS printing: OFF (persists across reboots)");
+    } else if (cmd.equalsIgnoreCase("status print status")) {
+      Serial.print("STATUS printing: ");
+      Serial.println(gStatusPrintEnabled ? "ON" : "OFF");
+    } else if (cmd.equalsIgnoreCase("dbg on")) {
+      gDbgPrintEnabled = true;
+      preferences.putBool("dbg_enable", gDbgPrintEnabled);
+      Serial.println("Debug RX printing: ON");
+    } else if (cmd.equalsIgnoreCase("dbg off")) {
+      gDbgPrintEnabled = false;
+      preferences.putBool("dbg_enable", gDbgPrintEnabled);
+      Serial.println("Debug RX printing: OFF");
+    } else if (cmd.equalsIgnoreCase("dbg status")) {
+      Serial.print("Debug RX printing: ");
+      Serial.println(gDbgPrintEnabled ? "ON" : "OFF");
+    } else if (cmd.equalsIgnoreCase("help")) {
+      Serial.println("Commands:");
+      Serial.println("  stm on/off/status  - STM32 UART link switch");
+      Serial.println("  dbg on/off/status  - RX frame & error rate debug printing (default: OFF)");
+      Serial.println("  help               - Show this menu");
     }
   }
 
@@ -420,14 +465,16 @@ void loop() {
   static unsigned long lastStatusPrint = 0;
   if (millis() - lastStatusPrint > 1000) {
     lastStatusPrint = millis();
-    Serial.print("STATUS: frames=");
-    Serial.print(framesReceived);
-    Serial.print(" cksum_err=");
-    Serial.print(checksumErrors);
-    Serial.print(" last_frame_ms_ago=");
-    Serial.print(millis() - lastFrameTime);
-    Serial.print(" link=");
-    Serial.println(gStmLinkEnabled ? "ON" : "OFF");
+    if (gStatusPrintEnabled) {
+      Serial.print("STATUS: frames=");
+      Serial.print(framesReceived);
+      Serial.print(" cksum_err=");
+      Serial.print(checksumErrors);
+      Serial.print(" last_frame_ms_ago=");
+      Serial.print(millis() - lastFrameTime);
+      Serial.print(" link=");
+      Serial.println(gStmLinkEnabled ? "ON" : "OFF");
+    }
   }
 
   delay(15); 
